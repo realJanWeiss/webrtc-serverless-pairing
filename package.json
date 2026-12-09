@@ -1,0 +1,30 @@
+{
+  "name": "webrtc-serverless-pairing",
+  "version": "0.1.0",
+  "description": "Pair two browsers over WebRTC without signaling server",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/realJanWeiss/webrtc-serverless-pairing.git"
+  },
+  "bugs": {
+    "url": "https://github.com/realJanWeiss/webrtc-serverless-pairing/issues"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}
