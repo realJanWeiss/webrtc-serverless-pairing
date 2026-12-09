@@ -1,6 +1,6 @@
 {
   "name": "webrtc-serverless-pairing",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.0",
   "description": "Pair two browsers over WebRTC without a signaling server",
   "type": "module",
   "types": "./dist/index.d.ts",
