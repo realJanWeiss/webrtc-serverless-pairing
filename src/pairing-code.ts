@@ -6,14 +6,22 @@ const maxDecodedSdpLength = 64_000
 export async function encodeSdp(sdp: string, signal: AbortSignal) {
   const stream = new Blob([sdp]).stream().pipeThrough(new CompressionStream('deflate'), { signal })
   const bytes = new Uint8Array(await new Response(stream).arrayBuffer())
-  return btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
+  return btoa(String.fromCharCode(...bytes))
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replace(/=+$/, '')
 }
 
 export async function decodeSdp(encoded: string, signal: AbortSignal) {
   if (!encoded || encoded.length > maxEncodedSdpLength) throw new WebRtcPairingError('invalid-code')
   try {
-    const bytes = Uint8Array.from(atob(encoded.replaceAll('-', '+').replaceAll('_', '/')), char => char.charCodeAt(0))
-    const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'), { signal }).getReader()
+    const bytes = Uint8Array.from(atob(encoded.replaceAll('-', '+').replaceAll('_', '/')), char =>
+      char.charCodeAt(0),
+    )
+    const reader = new Blob([bytes])
+      .stream()
+      .pipeThrough(new DecompressionStream('deflate'), { signal })
+      .getReader()
     const decoder = new TextDecoder()
     let sdp = ''
     while (true) {

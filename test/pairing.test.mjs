@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { answerInvite, createInvite } from 'webrtc-serverless-pairing'
 
-const sdp = 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n'
+const sdp =
+  'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n'
 
 function mockConnections(t) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection')
@@ -37,10 +38,17 @@ function mockConnections(t) {
     }
 
     async setLocalDescription() {
-      this.localDescription = { type: this.remoteDescription?.type === 'offer' ? 'answer' : 'offer', sdp }
+      this.localDescription = {
+        type: this.remoteDescription?.type === 'offer' ? 'answer' : 'offer',
+        sdp,
+      }
     }
-    async setRemoteDescription(description) { this.remoteDescription = description }
-    close() { this.closed = true }
+    async setRemoteDescription(description) {
+      this.remoteDescription = description
+    }
+    close() {
+      this.closed = true
+    }
   }
   t.after(() => {
     if (original) Object.defineProperty(globalThis, 'RTCPeerConnection', original)
@@ -88,12 +96,14 @@ test('aborting during compression rejects setup without issuing an invitation', 
   globalThis.CompressionStream = class {
     constructor(format) {
       const native = new Original(format)
-      const readable = native.readable.pipeThrough(new TransformStream({
-        flush() {
-          begin()
-          return blocked
-        },
-      }))
+      const readable = native.readable.pipeThrough(
+        new TransformStream({
+          flush() {
+            begin()
+            return blocked
+          },
+        }),
+      )
       return { writable: native.writable, readable }
     }
   }

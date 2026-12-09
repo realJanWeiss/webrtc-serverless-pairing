@@ -43,7 +43,9 @@ export type WebRtcAnswer = {
 
 /** Create an independent invitation for a browser-to-browser LAN connection. */
 export async function createInvite(options: WebRtcPairingOptions = {}): Promise<WebRtcInvite> {
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('')
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), b =>
+    b.toString(16).padStart(2, '0'),
+  ).join('')
   const pairing = new PairingConnection(options)
   const code = await pairing.prepareCode(id)
   pairing.throwIfClosed()
@@ -75,7 +77,10 @@ export async function createInvite(options: WebRtcPairingOptions = {}): Promise<
 }
 
 /** Create a reply to share with the inviter, then wait for the connection to open. */
-export async function answerInvite(text: string, options: WebRtcPairingOptions = {}): Promise<WebRtcAnswer> {
+export async function answerInvite(
+  text: string,
+  options: WebRtcPairingOptions = {},
+): Promise<WebRtcAnswer> {
   const invite = splitCode(text)
   if (!invite || !/^[a-f\d]{16}$/.test(invite.id)) throw new WebRtcPairingError('invalid-invite')
   const pairing = new PairingConnection(options)

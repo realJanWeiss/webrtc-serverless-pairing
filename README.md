@@ -35,20 +35,24 @@ Use `cancel()` on the invite or answer while pairing and `peer.close()` after th
 
 `peer.send()` accepts strings and uses the reliable channel by default. To send updates over an unreliable channel, set the same `unreliableChannel` label on both browsers and call `peer.send(message, 'unreliable')`. That call uses the reliable channel until the unreliable channel opens or whenever it is unavailable.
 
-| Result | Meaning |
-| --- | --- |
-| `queued` | The browser accepted the message into its send buffer. |
-| `dropped` | The unreliable channel already has buffered data or could not queue the update. |
-| `backpressure` | The reliable channel's send buffer is busy. |
-| `not-open` | The connection or data channel is no longer open. |
-| `too-large` | The message exceeds the data channel's size limit. |
+| Result         | Meaning                                                                         |
+| -------------- | ------------------------------------------------------------------------------- |
+| `queued`       | The browser accepted the message into its send buffer.                          |
+| `dropped`      | The unreliable channel already has buffered data or could not queue the update. |
+| `backpressure` | The reliable channel's send buffer is busy.                                     |
+| `not-open`     | The connection or data channel is no longer open.                               |
+| `too-large`    | The message exceeds the data channel's size limit.                              |
 
 ## Development
 
 ```sh
 pnpm install --frozen-lockfile
+pnpm lint
+pnpm fmt:check
 pnpm test
 npm pack --dry-run
 ```
+
+Run `pnpm fmt` to apply formatting.
 
 The TypeScript compiler emits ESM and declarations into `dist/`. Tests import the package through its public export. The `prepack` script builds the distribution before npm packs the compiled files, package metadata, and README.

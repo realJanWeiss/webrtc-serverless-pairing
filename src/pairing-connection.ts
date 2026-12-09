@@ -12,7 +12,9 @@ export class PairingConnection {
   private readonly options: WebRtcPairingOptions
   private readonly reliableLabel: string
   private finishOpening!: () => void
-  private readonly opening = new Promise<void>(resolve => { this.finishOpening = resolve })
+  private readonly opening = new Promise<void>(resolve => {
+    this.finishOpening = resolve
+  })
   private readonly peer: WebRtcPeer = {
     send: (data, delivery) => this.send(data, delivery),
     close: () => this.close(),
@@ -23,10 +25,12 @@ export class PairingConnection {
   private timeout?: ReturnType<typeof setTimeout>
 
   constructor(options: WebRtcPairingOptions) {
-    if (options.signal?.aborted) throw new WebRtcPairingError('closed', { cause: options.signal.reason })
+    if (options.signal?.aborted)
+      throw new WebRtcPairingError('closed', { cause: options.signal.reason })
     this.options = { ...options }
     this.reliableLabel = options.reliableChannel ?? 'webrtc-pairing'
-    if (this.reliableLabel === options.unreliableChannel) throw new TypeError('Data channel labels must be distinct.')
+    if (this.reliableLabel === options.unreliableChannel)
+      throw new TypeError('Data channel labels must be distinct.')
     this.connection = new RTCPeerConnection({ iceServers: [] })
     options.signal?.addEventListener('abort', this.cancel, { once: true })
     this.connection.ondatachannel = ({ channel }) => this.attach(channel)
@@ -42,7 +46,10 @@ export class PairingConnection {
       } else {
         this.attach(this.connection.createDataChannel(this.reliableLabel))
         const label = this.options.unreliableChannel
-        if (label !== undefined) this.attach(this.connection.createDataChannel(label, { ordered: false, maxRetransmits: 0 }))
+        if (label !== undefined)
+          this.attach(
+            this.connection.createDataChannel(label, { ordered: false, maxRetransmits: 0 }),
+          )
       }
       // WebRTC chooses an offer or answer based on whether a remote offer is pending.
       await this.interruptible(this.connection.setLocalDescription())
@@ -51,7 +58,10 @@ export class PairingConnection {
       if (!sdp?.includes('a=candidate:')) throw new WebRtcPairingError('no-candidates')
       return `${id}.${await this.interruptible(encodeSdp(sdp, this.signal))}`
     } catch (cause) {
-      const error = cause instanceof WebRtcPairingError ? cause : new WebRtcPairingError('connection-failed', { cause })
+      const error =
+        cause instanceof WebRtcPairingError
+          ? cause
+          : new WebRtcPairingError('connection-failed', { cause })
       this.close(error)
       throw error
     }
@@ -73,11 +83,15 @@ export class PairingConnection {
 
   startTimeout(defaultMs: number) {
     if (this.opened || this.signal.aborted) return
-    this.timeout = setTimeout(() => this.fail('connection-timeout'), this.options.connectionTimeoutMs ?? defaultMs)
+    this.timeout = setTimeout(
+      () => this.fail('connection-timeout'),
+      this.options.connectionTimeoutMs ?? defaultMs,
+    )
   }
 
   readonly cancel = () => {
-    if (!this.opened) this.close(new WebRtcPairingError('closed', { cause: this.options.signal?.reason }))
+    if (!this.opened)
+      this.close(new WebRtcPairingError('closed', { cause: this.options.signal?.reason }))
   }
 
   private async applyRemoteDescription(type: 'offer' | 'answer', encoded: string) {
@@ -93,7 +107,10 @@ export class PairingConnection {
 
   private send(data: string, delivery: 'reliable' | 'unreliable' = 'reliable'): WebRtcSendResult {
     if (this.reliable?.readyState !== 'open' || this.signal.aborted) return 'not-open'
-    const channel = delivery === 'unreliable' && this.unreliable?.readyState === 'open' ? this.unreliable : this.reliable
+    const channel =
+      delivery === 'unreliable' && this.unreliable?.readyState === 'open'
+        ? this.unreliable
+        : this.reliable
     if (channel === this.unreliable && channel.bufferedAmount > 0) return 'dropped'
     if (channel.bufferedAmount > reliableBufferLimit) return 'backpressure'
     try {
@@ -177,9 +194,14 @@ export class PairingConnection {
     let check!: () => void
     let timeout: ReturnType<typeof setTimeout> | undefined
     const gathering = new Promise<void>((resolve, reject) => {
-      check = () => { if (pc.iceGatheringState === 'complete') resolve() }
+      check = () => {
+        if (pc.iceGatheringState === 'complete') resolve()
+      }
       pc.addEventListener('icegatheringstatechange', check)
-      timeout = setTimeout(() => reject(new WebRtcPairingError('ice-timeout')), iceGatheringTimeoutMs)
+      timeout = setTimeout(
+        () => reject(new WebRtcPairingError('ice-timeout')),
+        iceGatheringTimeoutMs,
+      )
       check()
     })
     try {
