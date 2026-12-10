@@ -9,6 +9,8 @@ const errorMessages = {
   'no-candidates': 'No local ICE candidates found.',
   'connection-timeout': 'Timed out while opening the connection.',
   'connection-failed': 'The connection failed.',
+  'channel-failed': 'The data channel failed to open.',
+  'channel-timeout': 'Timed out while opening the data channel.',
 } as const
 
 export class WebRtcPairingError extends Error {

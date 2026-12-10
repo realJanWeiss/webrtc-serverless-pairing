@@ -20,21 +20,31 @@ function mockConnections(t, localSdp = sdp) {
     }
 
     createDataChannel(label, options) {
-      const channel = {
-        label,
-        options,
-        readyState: 'connecting',
-        bufferedAmount: 0,
-        messages: [],
+      const channel = new (class extends EventTarget {
+        label = label
+        ordered = options?.ordered ?? true
+        maxRetransmits = options?.maxRetransmits ?? null
+        maxPacketLifeTime = options?.maxPacketLifeTime ?? null
+        readyState = 'connecting'
+        bufferedAmount = 0
+        messages = []
+
         send(data) {
           if (data.length > 16) throw new TypeError('Message exceeds the negotiated size')
           this.messages.push(data)
-        },
+        }
         open() {
           this.readyState = 'open'
           this.onopen?.()
-        },
-      }
+          this.dispatchEvent(new Event('open'))
+        }
+        close() {
+          if (this.readyState === 'closed') return
+          this.readyState = 'closed'
+          this.onclose?.()
+          this.dispatchEvent(new Event('close'))
+        }
+      })()
       this.channels.push(channel)
       return channel
     }
@@ -101,6 +111,7 @@ test('invitations are independent and consume one valid answer after allowing re
   const peer = await opening
   t.after(peer.close)
   assert.equal(peer.send('ready'), 'queued')
+  assert.deepEqual(connections[0].channels[0].messages, ['ready'])
 })
 
 test('a QR invitation preserves Base45 spaces and periods and accepts a URL reply', async t => {
@@ -132,18 +143,6 @@ test('a QR invitation preserves Base45 spaces and periods and accepts a URL repl
   connections[0].channels[0].open()
   const peer = await opening
   t.after(peer.close)
-})
-
-test('an invitation creates the unreliable channel with unordered delivery and no retransmissions', async t => {
-  const unreliableLabel = 'updates'
-  const connections = mockConnections(t)
-  const invite = await createInvite({ unreliableChannel: unreliableLabel })
-  t.after(invite.cancel)
-
-  const unreliable = connections[0].channels.find(channel => channel.label === unreliableLabel)
-  assert.ok(unreliable)
-  assert.equal(unreliable.options?.ordered, false)
-  assert.equal(unreliable.options?.maxRetransmits, 0)
 })
 
 test('an invitation without ICE candidates rejects and closes the connection', async t => {
@@ -237,16 +236,13 @@ test('a connected peer receives early messages and reports send failures without
   const controller = new AbortController()
   const answer = await answerInvite(invite.urlToken, {
     signal: controller.signal,
-    unreliableChannel: 'updates',
     onMessage: data => received.push(data),
     onLost: error => failures.push(error.code),
   })
   t.after(answer.cancel)
   const connection = connections[1]
   const reliable = connection.createDataChannel('webrtc-pairing')
-  const unreliable = connection.createDataChannel('updates')
   connection.ondatachannel({ channel: reliable })
-  connection.ondatachannel({ channel: unreliable })
   reliable.open()
   reliable.onmessage({ data: 'initial state' })
   const peer = await answer.waitForPeer()
@@ -255,22 +251,90 @@ test('a connected peer receives early messages and reports send failures without
   assert.deepEqual(received, ['initial state'])
 
   assert.equal(peer.send('x'.repeat(17)), 'too-large')
-  assert.equal(peer.send('fallback', 'unreliable'), 'queued')
-  assert.deepEqual(reliable.messages, ['fallback'])
-
-  unreliable.open()
-  assert.equal(peer.send('update', 'unreliable'), 'queued')
-  assert.deepEqual(unreliable.messages, ['update'])
-
   reliable.bufferedAmount = 128 * 1024 + 1
   assert.equal(peer.send('reliable'), 'backpressure')
-  unreliable.bufferedAmount = 1
-  assert.equal(peer.send('next update', 'unreliable'), 'dropped')
-  assert.deepEqual(reliable.messages, ['fallback'])
-  assert.deepEqual(unreliable.messages, ['update'])
+  assert.deepEqual(reliable.messages, [])
+  const unexpected = connection.createDataChannel('unexpected')
+  unexpected.open()
+  connection.ondatachannel({ channel: unexpected })
+  assert.equal(unexpected.readyState, 'closed')
   assert.deepEqual(failures, [])
   assert.equal(connection.closed, false)
   reliable.onclose()
   assert.deepEqual(failures, ['connection-failed'])
   assert.equal(peer.send('after close'), 'not-open')
+})
+
+test('named channels have independent delivery, messages, and lifetimes', async t => {
+  const connections = mockConnections(t)
+  const received = []
+  const incoming = []
+  const closed = []
+  const invite = await createInvite()
+  t.after(invite.cancel)
+  const answer = await answerInvite(invite.urlToken, {
+    onChannel(channel) {
+      incoming.push(channel)
+      channel.onMessage = data => received.push(data)
+      channel.onClose = () => closed.push(channel.name)
+    },
+  })
+  const connection = connections[1]
+  const reliable = connection.createDataChannel('webrtc-pairing')
+  connection.ondatachannel({ channel: reliable })
+  reliable.open()
+  const peer = await answer.waitForPeer()
+  t.after(peer.close)
+
+  await assert.rejects(peer.openChannel('webrtc-pairing'), TypeError)
+  await assert.rejects(peer.openChannel(''), TypeError)
+  const opening = peer.openChannel('cursor', {
+    delivery: 'unreliable',
+    onMessage: data => received.push(data),
+    onClose: () => closed.push('cursor'),
+  })
+  const rawCursor = connection.channels.at(-1)
+  assert.equal(rawCursor.ordered, false)
+  assert.equal(rawCursor.maxRetransmits, 0)
+  rawCursor.open()
+  rawCursor.onmessage({ data: 'first cursor' })
+  const cursor = await opening
+  assert.equal(cursor.delivery, 'unreliable')
+  assert.equal(cursor.send('update'), 'queued')
+  rawCursor.bufferedAmount = 1
+  assert.equal(cursor.send('next update'), 'dropped')
+  assert.deepEqual(rawCursor.messages, ['update'])
+
+  for (let i = 0; i < 2; i++) {
+    const rawNotes = connection.createDataChannel('notes')
+    rawNotes.open()
+    connection.ondatachannel({ channel: rawNotes })
+    rawNotes.onmessage({ data: `first note ${i}` })
+  }
+  assert.notEqual(incoming[0], incoming[1])
+  assert.equal(incoming[0].name, 'notes')
+  assert.equal(incoming[0].delivery, 'reliable')
+  assert.deepEqual(received, ['first cursor', 'first note 0', 'first note 1'])
+
+  cursor.close()
+  assert.equal(cursor.send('after close'), 'not-open')
+  assert.equal(peer.send('still open'), 'queued')
+  assert.equal(incoming[0].send('still open'), 'queued')
+
+  const rejected = peer.openChannel('rejected')
+  connection.channels.at(-1).close()
+  await assert.rejects(rejected, { code: 'channel-failed' })
+
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const stalled = peer.openChannel('stalled')
+  const rawStalled = connection.channels.at(-1)
+  t.mock.timers.tick(20_000)
+  await assert.rejects(stalled, { code: 'channel-timeout' })
+  assert.equal(rawStalled.readyState, 'closed')
+
+  const pending = peer.openChannel('pending')
+  peer.close()
+  await assert.rejects(pending, { code: 'closed' })
+  await assert.rejects(peer.openChannel('after close'), { code: 'closed' })
+  assert.deepEqual(closed, ['cursor', 'notes', 'notes'])
 })

@@ -7,9 +7,17 @@
     import { answerInvite, createInvite } from '/dist/index.js'
 
     const received = document.querySelector('#received')
+    const channels = new Map()
+    const channelMessages = new Map()
+    const closedChannels = new Set()
     const options = {
       onMessage(message) {
         received.textContent = message
+      },
+      onChannel(channel) {
+        channels.set(channel.name, channel)
+        channel.onMessage = message => channelMessages.set(channel.name, message)
+        channel.onClose = () => closedChannels.add(channel.name)
       },
     }
     let invite
@@ -33,6 +41,27 @@
       },
       send(message) {
         return peer.send(message)
+      },
+      async openChannel({ name, delivery, message }) {
+        const channel = await peer.openChannel(name, {
+          delivery,
+          onMessage: data => channelMessages.set(name, data),
+        })
+        channels.set(name, channel)
+        return channel.send(message)
+      },
+      readChannel(name) {
+        return {
+          delivery: channels.get(name)?.delivery,
+          message: channelMessages.get(name),
+          closed: closedChannels.has(name),
+        }
+      },
+      sendOnChannel({ name, message }) {
+        return channels.get(name).send(message)
+      },
+      closeChannel(name) {
+        channels.get(name).close()
       },
     }
   </script>

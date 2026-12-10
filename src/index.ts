@@ -9,19 +9,39 @@ export type WebRtcPairingOptions = {
   signal?: AbortSignal
   /** Defaults to 20 seconds after applying an answer or 120 seconds after creating one. */
   connectionTimeoutMs?: number
-  reliableChannel?: string
-  unreliableChannel?: string
   /** Registered during setup so it can receive the peer's first message. */
   onMessage?: (data: string) => void
+  /** Called for each channel opened by the other peer. Set its onMessage here to receive the first message. */
+  onChannel?: (channel: WebRtcChannel) => void
   /** Reports an unexpected disconnect after the peer has opened. */
   onLost?: (error: WebRtcPairingError) => void
 }
 
 export type WebRtcSendResult = 'queued' | 'dropped' | 'backpressure' | 'not-open' | 'too-large'
 
+export type WebRtcChannelDelivery = 'reliable' | 'unreliable'
+
+export type WebRtcChannelOptions = {
+  /** Defaults to reliable, ordered delivery. */
+  delivery?: WebRtcChannelDelivery
+  onMessage?: (data: string) => void
+  onClose?: () => void
+}
+
+export type WebRtcChannel = {
+  readonly name: string
+  readonly delivery: WebRtcChannelDelivery
+  onMessage?: (data: string) => void
+  onClose?: () => void
+  send(data: string): WebRtcSendResult
+  close(): void
+}
+
 export type WebRtcPeer = {
-  /** Unreliable sends use the reliable channel when the unreliable channel is unavailable. */
-  send(data: string, delivery?: 'reliable' | 'unreliable'): WebRtcSendResult
+  /** Sends on the default reliable channel. */
+  send(data: string): WebRtcSendResult
+  /** Opens a separate, bidirectional channel. Resolves when the transport opens it. */
+  openChannel(name: string, options?: WebRtcChannelOptions): Promise<WebRtcChannel>
   close(): void
 }
 

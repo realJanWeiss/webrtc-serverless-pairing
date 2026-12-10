@@ -38,15 +38,64 @@ Use `cancel()` on the invite or answer while pairing and `peer.close()` after th
 
 ## Send messages
 
-`peer.send()` accepts strings and uses the reliable channel by default. To send updates over an unreliable channel, set the same `unreliableChannel` label on both browsers and call `peer.send(message, 'unreliable')`. That call uses the reliable channel until the unreliable channel opens or whenever it is unavailable.
+`peer.send()` accepts strings and sends them in order on the default reliable channel. The other browser receives them through the `onMessage` option passed during pairing. Use it for messages such as a chat message or a game move.
 
-| Result         | Meaning                                                                         |
-| -------------- | ------------------------------------------------------------------------------- |
-| `queued`       | The browser accepted the message into its send buffer.                          |
-| `dropped`      | The unreliable channel already has buffered data or could not queue the update. |
-| `backpressure` | The reliable channel's send buffer is busy.                                     |
-| `not-open`     | The connection or data channel is no longer open.                               |
-| `too-large`    | The message exceeds the data channel's size limit.                              |
+| Result         | Meaning                                                                |
+| -------------- | ---------------------------------------------------------------------- |
+| `queued`       | The browser accepted the message into its send buffer.                 |
+| `dropped`      | An unreliable channel has buffered data or could not queue the update. |
+| `backpressure` | The reliable channel's send buffer is busy.                            |
+| `not-open`     | The selected channel is still opening, closing, or closed.             |
+| `too-large`    | The message exceeds the data channel's size limit.                     |
+
+## Open a named channel
+
+After pairing, either browser can call `await peer.openChannel(name, options)` to open a separate bidirectional channel. Each call creates its own channel, even when two channels share a name. Names must be nonempty. The name `webrtc-pairing` is reserved for the default channel.
+
+Register `onChannel` in `createInvite()` or `answerInvite()` to receive channels opened by the other browser. Set `channel.onMessage` inside that callback to receive the first message. When opening a channel yourself, pass `onMessage` to `openChannel()` to register it before the channel opens. Incoming channels are closed automatically if `onChannel` is omitted. Inside the callback, use `channel.close()` to decline a channel. `openChannel()` resolves when the transport opens the channel, so a decline can surface as a rejection or as a close soon after opening.
+
+`openChannel()` rejects with `channel-failed` if the channel closes or reports an error before opening, or with `channel-timeout` if opening takes more than 20 seconds.
+
+Named channels use reliable, ordered delivery by default. Set `delivery: 'unreliable'` for frequent updates where each new value replaces the previous one. Unreliable messages can arrive out of order and the browser skips retransmission. Both channel types use the send results above. `channel.close()` closes that stream, and `peer.close()` closes every stream. Use `channel.onClose` to clean up when either side closes the channel.
+
+### Share a cursor position
+
+On the receiving browser, pass `cursorOptions` to `createInvite()` or `answerInvite()`. Use a sequence number to ignore stale positions that arrive out of order.
+
+```js
+const cursorOptions = {
+  onChannel(channel) {
+    if (channel.name !== 'cursor') {
+      channel.close()
+      return
+    }
+
+    let latestSequence = 0
+    channel.onMessage = data => {
+      const { seq, x, y } = JSON.parse(data)
+      if (seq <= latestSequence) return
+
+      latestSequence = seq
+      console.log('Remote cursor position', x, y)
+    }
+  },
+}
+```
+
+On the sending browser, open the channel after `acceptAnswer()` or `waitForPeer()` returns a `peer`.
+
+```js
+const cursor = await peer.openChannel('cursor', { delivery: 'unreliable' })
+let sequence = 0
+
+function sendPosition({ clientX: x, clientY: y }) {
+  // The next pointer move replaces any update that could not be queued.
+  cursor.send(JSON.stringify({ seq: ++sequence, x, y }))
+}
+
+window.addEventListener('pointermove', sendPosition)
+cursor.onClose = () => window.removeEventListener('pointermove', sendPosition)
+```
 
 ## Development
 
@@ -62,7 +111,7 @@ Run `pnpm fmt` to apply formatting.
 
 The TypeScript compiler emits ESM and declarations into `dist/`. Tests import the package through its public export. The `prepack` script builds the distribution before npm packs the compiled files, package metadata, and README.
 
-Run the browser smoke test with Playwright's headless Chromium. It pairs two isolated browser contexts on the same machine and verifies message delivery in both directions.
+Run the browser smoke test with Playwright's headless Chromium. It pairs two isolated browser contexts on the same machine and verifies that both peers can open channels, exchange messages, and close individual channels.
 
 ```sh
 pnpm exec playwright install --only-shell chromium
