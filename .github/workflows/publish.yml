@@ -6,7 +6,6 @@ on:
 
 jobs:
   publish:
-    if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -23,12 +22,27 @@ jobs:
           package-manager-cache: false
 
       - name: Validate release version
+        id: release
+        env:
+          GITHUB_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           version="$(node -p "require('./package.json').version")"
-          if [[ "$GITHUB_REF_NAME" != "v$version" || "$version" == *-* ]]; then
-            echo "Expected a stable package version matching the release tag. Got version $version and tag $GITHUB_REF_NAME."
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected tag v$version, got $GITHUB_REF_NAME."
             exit 1
           fi
+          if [[ "${version%%+*}" == *-* ]]; then
+            prerelease=true
+            npm_tag=next
+          else
+            prerelease=false
+            npm_tag=latest
+          fi
+          if [[ "$GITHUB_PRERELEASE" != "$prerelease" ]]; then
+            echo "The GitHub prerelease setting must match package version $version."
+            exit 1
+          fi
+          echo "npm-tag=$npm_tag" >> "$GITHUB_OUTPUT"
 
       - uses: pnpm/action-setup@v6.1.0
         with:
@@ -40,6 +54,8 @@ jobs:
       - run: pnpm test
 
       - name: Stage package on npm
+        env:
+          NPM_TAG: ${{ steps.release.outputs.npm-tag }}
         run: |
           npm --version
-          npm stage publish --access public
+          npm stage publish --access public --tag "$NPM_TAG"
