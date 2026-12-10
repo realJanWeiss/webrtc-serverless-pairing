@@ -1,4 +1,4 @@
-import { splitCode } from './pairing-code.js'
+import { createPairingId, parsePairingCode } from './pairing-code.js'
 import { PairingConnection } from './pairing-connection.js'
 import { WebRtcPairingError } from './pairing-error.js'
 
@@ -25,16 +25,21 @@ export type WebRtcPeer = {
   close(): void
 }
 
-export type WebRtcInvite = {
-  readonly code: string
+type PairingCode = {
+  /** Base64url token to put into a URL or copy as text. */
+  readonly urlToken: string
+  /** Base45 text to pass directly to a QR generator in Alphanumeric mode. */
+  readonly qrText: string
+}
+
+export type WebRtcInvite = PairingCode & {
   /** Resolves when the peer opens. An invalid answer can be retried until a valid one is applied. */
   acceptAnswer(code: string, options?: { onConnecting?: () => void }): Promise<WebRtcPeer>
   /** Cancels the pending attempt. Close the peer after it opens. */
   cancel(): void
 }
 
-export type WebRtcAnswer = {
-  readonly code: string
+export type WebRtcAnswer = PairingCode & {
   /** Waits for the inviter to apply the answer and for the peer to open. */
   waitForPeer(): Promise<WebRtcPeer>
   /** Cancels the pending attempt. Close the peer after it opens. */
@@ -43,15 +48,13 @@ export type WebRtcAnswer = {
 
 /** Create an independent invitation for a browser-to-browser LAN connection. */
 export async function createInvite(options: WebRtcPairingOptions = {}): Promise<WebRtcInvite> {
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), b =>
-    b.toString(16).padStart(2, '0'),
-  ).join('')
+  const id = createPairingId()
   const pairing = new PairingConnection(options)
   const code = await pairing.prepareCode(id)
   pairing.throwIfClosed()
   let state: 'waiting' | 'applying' | 'used' = 'waiting'
   return {
-    code,
+    ...code,
     cancel: pairing.cancel,
     async acceptAnswer(text, { onConnecting } = {}) {
       if (state === 'used') throw new WebRtcPairingError('invite-used')
@@ -81,12 +84,12 @@ export async function answerInvite(
   text: string,
   options: WebRtcPairingOptions = {},
 ): Promise<WebRtcAnswer> {
-  const invite = splitCode(text)
+  const invite = parsePairingCode(text)
   if (!invite || !/^[a-f\d]{16}$/.test(invite.id)) throw new WebRtcPairingError('invalid-invite')
   const pairing = new PairingConnection(options)
-  const code = await pairing.prepareCode(invite.id, invite.encoded)
+  const code = await pairing.prepareCode(invite.id, invite.payload)
   pairing.throwIfClosed()
   // The guest cannot learn that an invitation was cancelled before the channel opens.
   pairing.startTimeout(120_000)
-  return { code, cancel: pairing.cancel, waitForPeer: () => pairing.waitForPeer() }
+  return { ...code, cancel: pairing.cancel, waitForPeer: () => pairing.waitForPeer() }
 }

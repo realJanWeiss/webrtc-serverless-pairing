@@ -5,7 +5,7 @@ import { answerInvite, createInvite } from 'webrtc-serverless-pairing'
 const sdp =
   'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n'
 
-function mockConnections(t) {
+function mockConnections(t, localSdp = sdp) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection')
   const connections = []
   globalThis.RTCPeerConnection = class extends EventTarget {
@@ -40,7 +40,7 @@ function mockConnections(t) {
     async setLocalDescription() {
       this.localDescription = {
         type: this.remoteDescription?.type === 'offer' ? 'answer' : 'offer',
-        sdp,
+        sdp: localSdp,
       }
     }
     async setRemoteDescription(description) {
@@ -64,27 +64,58 @@ test('invitations are independent and consume one valid answer after allowing re
     first.cancel()
     second.cancel()
   })
-  const [firstId] = first.code.split('.')
-  const [secondId] = second.code.split('.')
+  const [firstId] = first.urlToken.split('.')
+  const [secondId] = second.urlToken.split('.')
   assert.notEqual(firstId, secondId)
-  const answer = await answerInvite(first.code)
+  const answer = await answerInvite(first.urlToken)
   t.after(answer.cancel)
   assert.equal(connections[0].localDescription.type, 'offer')
   assert.equal(connections[2].localDescription.type, 'answer')
-  await assert.rejects(second.acceptAnswer(answer.code), { code: 'wrong-invite' })
+  await assert.rejects(second.acceptAnswer(answer.qrText), { code: 'wrong-invite' })
   await assert.rejects(first.acceptAnswer(`${firstId}.invalid`), { code: 'invalid-code' })
 
   const { promise: connecting, resolve: onConnecting } = Promise.withResolvers()
-  const opening = first.acceptAnswer(answer.code, { onConnecting })
-  await assert.rejects(first.acceptAnswer(answer.code), { code: 'answer-in-progress' })
+  const opening = first.acceptAnswer(answer.qrText, { onConnecting })
+  await assert.rejects(first.acceptAnswer(answer.qrText), { code: 'answer-in-progress' })
   await connecting
-  await assert.rejects(first.acceptAnswer(answer.code), { code: 'invite-used' })
+  await assert.rejects(first.acceptAnswer(answer.qrText), { code: 'invite-used' })
   assert.equal(connections[0].remoteDescription.type, 'answer')
   assert.equal(connections[0].channels[0].readyState, 'connecting')
   connections[0].channels[0].open()
   const peer = await opening
   t.after(peer.close)
   assert.equal(peer.send('ready'), 'queued')
+})
+
+test('a QR invitation preserves Base45 spaces and periods and accepts a URL reply', async t => {
+  const localSdp = `${sdp}a=sctp-port:5000\r\n`
+  const connections = mockConnections(t, localSdp)
+  // The first two Base45 groups for this ID are " 00" and ".00".
+  t.mock.method(crypto, 'getRandomValues', bytes => {
+    bytes.set([0, 36, 0, 42, 0, 0, 0, 0])
+    return bytes
+  })
+  const invite = await createInvite()
+  t.after(invite.cancel)
+  assert.match(invite.qrText, /^1 00\.00[0-9A-Z $%*+\-./:]*:$/)
+  assert.match(invite.urlToken, /^0024002a00000000\.[A-Za-z0-9_-]+$/)
+  await assert.rejects(answerInvite(invite.qrText.replace(' 00', '?00')), {
+    code: 'invalid-invite',
+  })
+  await assert.rejects(answerInvite(invite.qrText.replace(' 00', ':::')), {
+    code: 'invalid-invite',
+  })
+
+  const answer = await answerInvite(`\n${invite.qrText}\t`)
+  t.after(answer.cancel)
+  assert.deepEqual(connections[1].remoteDescription, { type: 'offer', sdp: localSdp })
+  const { promise: connecting, resolve: onConnecting } = Promise.withResolvers()
+  const opening = invite.acceptAnswer(answer.urlToken, { onConnecting })
+  await connecting
+  assert.deepEqual(connections[0].remoteDescription, { type: 'answer', sdp: localSdp })
+  connections[0].channels[0].open()
+  const peer = await opening
+  t.after(peer.close)
 })
 
 test('aborting during compression rejects setup without issuing an invitation', async t => {
@@ -144,7 +175,7 @@ test('cancelling an answer rejects the pending guest peer', async t => {
   const connections = mockConnections(t)
   const invite = await createInvite()
   t.after(invite.cancel)
-  const answer = await answerInvite(invite.code)
+  const answer = await answerInvite(invite.urlToken)
   const waiting = answer.waitForPeer()
   answer.cancel()
   await assert.rejects(waiting, { code: 'closed' })
@@ -155,11 +186,11 @@ test('a connection timeout consumes an applied answer and closes the pending con
   const connections = mockConnections(t)
   const invite = await createInvite({ connectionTimeoutMs: 0 })
   t.after(invite.cancel)
-  const answer = await answerInvite(invite.code)
+  const answer = await answerInvite(invite.urlToken)
   t.after(answer.cancel)
 
-  await assert.rejects(invite.acceptAnswer(answer.code), { code: 'connection-timeout' })
-  await assert.rejects(invite.acceptAnswer(answer.code), { code: 'invite-used' })
+  await assert.rejects(invite.acceptAnswer(answer.urlToken), { code: 'connection-timeout' })
+  await assert.rejects(invite.acceptAnswer(answer.urlToken), { code: 'invite-used' })
   assert.equal(connections[0].closed, true)
 })
 
@@ -170,7 +201,7 @@ test('a connected peer receives early messages and reports send failures without
   const invite = await createInvite()
   t.after(invite.cancel)
   const controller = new AbortController()
-  const answer = await answerInvite(invite.code, {
+  const answer = await answerInvite(invite.urlToken, {
     signal: controller.signal,
     unreliableChannel: 'updates',
     onMessage: data => received.push(data),

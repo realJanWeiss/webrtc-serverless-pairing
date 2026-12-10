@@ -1,5 +1,5 @@
 import type { WebRtcPairingOptions, WebRtcPeer, WebRtcSendResult } from './index.js'
-import { decodeSdp, encodeSdp, splitCode } from './pairing-code.js'
+import { decodeSdp, encodePairingCode, parsePairingCode, type SdpPayload } from './pairing-code.js'
 import { WebRtcPairingError } from './pairing-error.js'
 
 const iceGatheringTimeoutMs = 12_000
@@ -39,7 +39,7 @@ export class PairingConnection {
     }
   }
 
-  async prepareCode(id: string, remoteOffer?: string) {
+  async prepareCode(id: string, remoteOffer?: SdpPayload) {
     try {
       if (remoteOffer !== undefined) {
         await this.applyRemoteDescription('offer', remoteOffer)
@@ -56,7 +56,7 @@ export class PairingConnection {
       await this.waitForIce()
       const sdp = this.connection.localDescription?.sdp
       if (!sdp?.includes('a=candidate:')) throw new WebRtcPairingError('no-candidates')
-      return `${id}.${await this.interruptible(encodeSdp(sdp, this.signal))}`
+      return await this.interruptible(encodePairingCode(id, sdp, this.signal))
     } catch (cause) {
       const error =
         cause instanceof WebRtcPairingError
@@ -69,10 +69,10 @@ export class PairingConnection {
 
   async applyAnswer(id: string, text: string) {
     this.throwIfClosed()
-    const answer = splitCode(text)
-    if (!answer?.encoded) throw new WebRtcPairingError('invalid-code')
+    const answer = parsePairingCode(text)
+    if (!answer?.payload) throw new WebRtcPairingError('invalid-code')
     if (answer.id !== id) throw new WebRtcPairingError('wrong-invite')
-    await this.applyRemoteDescription('answer', answer.encoded)
+    await this.applyRemoteDescription('answer', answer.payload)
   }
 
   async waitForPeer() {
@@ -94,8 +94,8 @@ export class PairingConnection {
       this.close(new WebRtcPairingError('closed', { cause: this.options.signal?.reason }))
   }
 
-  private async applyRemoteDescription(type: 'offer' | 'answer', encoded: string) {
-    const sdp = await this.interruptible(decodeSdp(encoded, this.signal))
+  private async applyRemoteDescription(type: 'offer' | 'answer', payload: SdpPayload) {
+    const sdp = await this.interruptible(decodeSdp(payload, this.signal))
     try {
       this.throwIfClosed()
       await this.interruptible(this.connection.setRemoteDescription({ type, sdp }))

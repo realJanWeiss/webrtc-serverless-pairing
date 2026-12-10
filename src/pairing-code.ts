@@ -1,23 +1,50 @@
 import { WebRtcPairingError } from './pairing-error.js'
 
-const maxEncodedSdpLength = 32_000
+const pairingIdLength = 8
+const maxCompressedSdpLength = 24_000
+const maxUrlSdpLength = (maxCompressedSdpLength * 4) / 3
+const maxQrPayloadLength = ((pairingIdLength + maxCompressedSdpLength) * 3) / 2
 const maxDecodedSdpLength = 64_000
+const base45Alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:'
+const qrVersion = '1'
+const qrTerminator = ':'
 
-export async function encodeSdp(sdp: string, signal: AbortSignal) {
+export type SdpPayload = string | Uint8Array<ArrayBuffer>
+
+export function createPairingId() {
+  return formatPairingId(crypto.getRandomValues(new Uint8Array(pairingIdLength)))
+}
+
+export async function encodePairingCode(id: string, sdp: string, signal: AbortSignal) {
   const stream = new Blob([sdp]).stream().pipeThrough(new CompressionStream('deflate'), { signal })
   const bytes = new Uint8Array(await new Response(stream).arrayBuffer())
-  return btoa(String.fromCharCode(...bytes))
+  if (bytes.length > maxCompressedSdpLength) throw new WebRtcPairingError('invalid-code')
+  const urlSdp = btoa(String.fromCharCode(...bytes))
     .replaceAll('+', '-')
     .replaceAll('/', '_')
     .replace(/=+$/, '')
+
+  const qrBytes = new Uint8Array(pairingIdLength + bytes.length)
+  for (let i = 0; i < pairingIdLength; i++) {
+    qrBytes[i] = Number.parseInt(id.slice(i * 2, i * 2 + 2), 16)
+  }
+  qrBytes.set(bytes, pairingIdLength)
+
+  return {
+    urlToken: `${id}.${urlSdp}`,
+    qrText: `${qrVersion}${encodeBase45(qrBytes)}${qrTerminator}`,
+  }
 }
 
-export async function decodeSdp(encoded: string, signal: AbortSignal) {
-  if (!encoded || encoded.length > maxEncodedSdpLength) throw new WebRtcPairingError('invalid-code')
+export async function decodeSdp(payload: SdpPayload, signal: AbortSignal) {
   try {
-    const bytes = Uint8Array.from(atob(encoded.replaceAll('-', '+').replaceAll('_', '/')), char =>
-      char.charCodeAt(0),
-    )
+    let bytes = payload
+    if (typeof payload === 'string') {
+      if (!payload || payload.length > maxUrlSdpLength) throw new Error()
+      bytes = Uint8Array.from(atob(payload.replaceAll('-', '+').replaceAll('_', '/')), char =>
+        char.charCodeAt(0),
+      )
+    }
     const reader = new Blob([bytes])
       .stream()
       .pipeThrough(new DecompressionStream('deflate'), { signal })
@@ -41,7 +68,57 @@ export async function decodeSdp(encoded: string, signal: AbortSignal) {
   }
 }
 
-export function splitCode(text: string) {
-  const [id, encoded, ...extra] = text.trim().split('.')
-  if (encoded !== undefined && !extra.length) return { id, encoded }
+export function parsePairingCode(text: string): { id: string; payload: SdpPayload } | undefined {
+  const code = text.trim()
+  if (code.startsWith(qrVersion) && code.endsWith(qrTerminator)) {
+    const encoded = code.slice(qrVersion.length, -qrTerminator.length)
+    if (encoded.length > maxQrPayloadLength) return
+    const bytes = decodeBase45(encoded)
+    if (!bytes || bytes.length <= pairingIdLength) return
+    return {
+      id: formatPairingId(bytes.subarray(0, pairingIdLength)),
+      payload: bytes.subarray(pairingIdLength),
+    }
+  }
+
+  const [id, payload, ...extra] = code.split('.')
+  if (payload !== undefined && !extra.length) return { id, payload }
+}
+
+function formatPairingId(bytes: Uint8Array) {
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function encodeBase45(bytes: Uint8Array) {
+  let encoded = ''
+  for (let i = 0; i < bytes.length; i += 2) {
+    const hasPair = i + 1 < bytes.length
+    const value = hasPair ? bytes[i] * 256 + bytes[i + 1] : bytes[i]
+    encoded += base45Alphabet[value % 45] + base45Alphabet[Math.floor(value / 45) % 45]
+    if (hasPair) encoded += base45Alphabet[Math.floor(value / (45 * 45))]
+  }
+  return encoded
+}
+
+function decodeBase45(encoded: string) {
+  if (encoded.length % 3 === 1) return
+  const bytes = new Uint8Array(Math.floor((encoded.length * 2) / 3))
+  for (let i = 0, offset = 0; i < encoded.length; i += 3) {
+    const low = base45Alphabet.indexOf(encoded[i])
+    const middle = base45Alphabet.indexOf(encoded[i + 1])
+    if (low < 0 || middle < 0) return
+    const lowValue = low + middle * 45
+
+    if (i + 2 === encoded.length) {
+      if (lowValue > 255) return
+      bytes[offset] = lowValue
+    } else {
+      const high = base45Alphabet.indexOf(encoded[i + 2])
+      const value = lowValue + high * 45 * 45
+      if (high < 0 || value > 65_535) return
+      bytes[offset++] = Math.floor(value / 256)
+      bytes[offset++] = value % 256
+    }
+  }
+  return bytes
 }

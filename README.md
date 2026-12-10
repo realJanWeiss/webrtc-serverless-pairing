@@ -4,30 +4,35 @@ Pair two browsers over WebRTC without a signaling server. Your app shares an inv
 
 ## Pair two browsers
 
-On the inviting browser, create an invite and share its code.
+On the inviting browser, create an invite and put its `urlToken` in the link you share.
 
 ```js
 import { createInvite } from 'webrtc-serverless-pairing'
 
 const invite = await createInvite({ onMessage: console.log })
-// Share invite.code with the other browser.
+const inviteUrl = new URL(location.href)
+inviteUrl.hash = invite.urlToken
+// Share inviteUrl with the other browser.
 
-// Once the other browser sends its reply:
-const peer = await invite.acceptAnswer(replyCode)
+// Once the other browser's reply QR code is scanned:
+const peer = await invite.acceptAnswer(scannedReply)
 peer.send('Hello from the inviter')
 ```
 
-On the answering browser, create a reply from the invitation and share the reply code before waiting for the connection.
+On the answering browser, read the invite token from the link and display the reply as a QR code before waiting for the connection.
 
 ```js
 import { answerInvite } from 'webrtc-serverless-pairing'
 
-const answer = await answerInvite(inviteCode, { onMessage: console.log })
-// Share answer.code with the inviting browser.
+const inviteToken = location.hash.slice(1)
+const answer = await answerInvite(inviteToken, { onMessage: console.log })
+// Pass answer.qrText to your QR generator.
 
 const peer = await answer.waitForPeer()
 peer.send('Hello from the answerer')
 ```
+
+Both invites and replies expose `urlToken` for links or copying and `qrText` for plain-text QR codes. `answerInvite()` and `acceptAnswer()` accept either representation. Use Alphanumeric mode when rendering `qrText` to get the smaller QR size. To make a phone's camera open the app, render the full invite URL as the QR instead.
 
 Use `cancel()` on the invite or answer while pairing and `peer.close()` after the connection opens. Pass an `AbortSignal` to `createInvite()` or `answerInvite()` to cancel setup, or pass `onLost` to handle an unexpected disconnect after the connection opens.
 
