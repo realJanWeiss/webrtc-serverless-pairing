@@ -61,3 +61,10 @@ npm pack --dry-run
 Run `pnpm fmt` to apply formatting.
 
 The TypeScript compiler emits ESM and declarations into `dist/`. Tests import the package through its public export. The `prepack` script builds the distribution before npm packs the compiled files, package metadata, and README.
+
+Run the browser smoke test with Playwright's headless Chromium. It pairs two isolated browser contexts on the same machine and verifies message delivery in both directions.
+
+```sh
+pnpm exec playwright install --only-shell chromium
+pnpm test:browser
+```

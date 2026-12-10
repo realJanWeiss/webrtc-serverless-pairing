@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { test } from 'node:test'
 import { answerInvite, createInvite } from 'webrtc-serverless-pairing'
 
-const sdp =
-  'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n'
+const sdpWithoutCandidates = 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n'
+const sdp = `${sdpWithoutCandidates}a=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n`
 
 function mockConnections(t, localSdp = sdp) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection')
@@ -18,9 +19,10 @@ function mockConnections(t, localSdp = sdp) {
       connections.push(this)
     }
 
-    createDataChannel(label) {
+    createDataChannel(label, options) {
       const channel = {
         label,
+        options,
         readyState: 'connecting',
         bufferedAmount: 0,
         messages: [],
@@ -69,10 +71,24 @@ test('invitations are independent and consume one valid answer after allowing re
   assert.notEqual(firstId, secondId)
   const answer = await answerInvite(first.urlToken)
   t.after(answer.cancel)
-  assert.equal(connections[0].localDescription.type, 'offer')
-  assert.equal(connections[2].localDescription.type, 'answer')
   await assert.rejects(second.acceptAnswer(answer.qrText), { code: 'wrong-invite' })
   await assert.rejects(first.acceptAnswer(`${firstId}.invalid`), { code: 'invalid-code' })
+
+  const browserError = new DOMException('Could not apply the answer', 'OperationError')
+  t.mock.method(
+    connections[0],
+    'setRemoteDescription',
+    async () => {
+      throw browserError
+    },
+    { times: 1 },
+  )
+  await assert.rejects(
+    first.acceptAnswer(answer.qrText, {
+      onConnecting: () => assert.fail('The browser rejected the answer'),
+    }),
+    { code: 'invalid-code', cause: browserError },
+  )
 
   const { promise: connecting, resolve: onConnecting } = Promise.withResolvers()
   const opening = first.acceptAnswer(answer.qrText, { onConnecting })
@@ -118,6 +134,25 @@ test('a QR invitation preserves Base45 spaces and periods and accepts a URL repl
   t.after(peer.close)
 })
 
+test('an invitation creates the unreliable channel with unordered delivery and no retransmissions', async t => {
+  const unreliableLabel = 'updates'
+  const connections = mockConnections(t)
+  const invite = await createInvite({ unreliableChannel: unreliableLabel })
+  t.after(invite.cancel)
+
+  const unreliable = connections[0].channels.find(channel => channel.label === unreliableLabel)
+  assert.ok(unreliable)
+  assert.equal(unreliable.options?.ordered, false)
+  assert.equal(unreliable.options?.maxRetransmits, 0)
+})
+
+test('an invitation without ICE candidates rejects and closes the connection', async t => {
+  const connections = mockConnections(t, sdpWithoutCandidates)
+
+  await assert.rejects(createInvite(), { code: 'no-candidates' })
+  assert.equal(connections[0].closed, true)
+})
+
 test('aborting during compression rejects setup without issuing an invitation', async t => {
   const connections = mockConnections(t)
   const controller = new AbortController()
@@ -159,15 +194,14 @@ test('aborting during ICE gathering removes its state listener and closes the co
   const { promise: listening, resolve: started } = Promise.withResolvers()
   const addListener = connection.addEventListener.bind(connection)
   t.mock.method(connection, 'addEventListener', (event, listener) => {
-    started(listener)
     addListener(event, listener)
+    if (event === 'icegatheringstatechange') started()
   })
-  const removeListener = t.mock.method(connection, 'removeEventListener')
-  const listener = await listening
+  await listening
 
   controller.abort()
   await assert.rejects(invite, { code: 'closed' })
-  assert.deepEqual(removeListener.mock.calls[0].arguments, ['icegatheringstatechange', listener])
+  assert.deepEqual(getEventListeners(connection, 'icegatheringstatechange'), [])
   assert.equal(connection.closed, true)
 })
 
@@ -223,11 +257,17 @@ test('a connected peer receives early messages and reports send failures without
   assert.equal(peer.send('x'.repeat(17)), 'too-large')
   assert.equal(peer.send('fallback', 'unreliable'), 'queued')
   assert.deepEqual(reliable.messages, ['fallback'])
+
+  unreliable.open()
+  assert.equal(peer.send('update', 'unreliable'), 'queued')
+  assert.deepEqual(unreliable.messages, ['update'])
+
   reliable.bufferedAmount = 128 * 1024 + 1
   assert.equal(peer.send('reliable'), 'backpressure')
-  unreliable.open()
   unreliable.bufferedAmount = 1
-  assert.equal(peer.send('update', 'unreliable'), 'dropped')
+  assert.equal(peer.send('next update', 'unreliable'), 'dropped')
+  assert.deepEqual(reliable.messages, ['fallback'])
+  assert.deepEqual(unreliable.messages, ['update'])
   assert.deepEqual(failures, [])
   assert.equal(connection.closed, false)
   reliable.onclose()

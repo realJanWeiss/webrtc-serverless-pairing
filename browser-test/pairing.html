@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>WebRTC pairing smoke test</title>
+  <output id="received"></output>
+  <script type="module">
+    import { answerInvite, createInvite } from '/dist/index.js'
+
+    const received = document.querySelector('#received')
+    const options = {
+      onMessage(message) {
+        received.textContent = message
+      },
+    }
+    let invite
+    let answer
+    let peer
+
+    window.pairing = {
+      async createInvite() {
+        invite = await createInvite(options)
+        return invite.urlToken
+      },
+      async answerInvite(urlToken) {
+        answer = await answerInvite(urlToken, options)
+        return answer.qrText
+      },
+      async acceptAnswer(qrText) {
+        peer = await invite.acceptAnswer(qrText)
+      },
+      async waitForPeer() {
+        peer = await answer.waitForPeer()
+      },
+      send(message) {
+        return peer.send(message)
+      },
+    }
+  </script>
+</html>

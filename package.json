@@ -27,9 +27,11 @@
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
     "test": "npm run build && node --test",
+    "test:browser": "npm run build && playwright test",
     "prepack": "npm run build"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.2",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
     "typescript": "7.0.2"
