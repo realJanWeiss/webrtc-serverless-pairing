@@ -9,12 +9,6 @@
   },
   "overrides": [
     {
-      "files": ["src/pairing-connection.ts"],
-      "rules": {
-        "unicorn/prefer-add-event-listener": "off"
-      }
-    },
-    {
       "files": ["test/**/*.mjs"],
       "env": {
         "browser": false,
