@@ -36,6 +36,12 @@ Both invites and replies expose `urlToken` for links or copying and `qrText` for
 
 Use `cancel()` on the invite or answer while pairing and `peer.close()` after the connection opens. Pass an `AbortSignal` to `createInvite()` or `answerInvite()` to cancel setup, or pass `onLost` to handle an unexpected disconnect after the connection opens.
 
+### Retries and timeouts
+
+If the inviter receives a malformed reply or one meant for another invite, call `acceptAnswer()` again with a corrected code. Once the browser accepts an answer, the invite is spent, even if the connection times out. Create a fresh invite to start over.
+
+The inviter waits up to 20 seconds after applying an answer. The answering browser waits up to 120 seconds from the time it creates the reply, including the time spent sharing it. Pass `connectionTimeoutMs` on either side to override that side's deadline. Gathering local ICE candidates has a separate 12-second limit.
+
 ## Send messages
 
 `peer.send()` accepts strings and sends them in order on the default reliable channel. The other browser receives them through the `onMessage` option passed during pairing. Use it for messages such as a chat message or a game move.
@@ -110,6 +116,8 @@ npm pack --dry-run
 Run `pnpm fmt` to apply formatting.
 
 The TypeScript compiler emits ESM and declarations into `dist/`. Tests import the package through its public export. The `prepack` script builds the distribution before npm packs the compiled files, package metadata, and README.
+
+The entry point in `src/index.ts` controls invitation use and retries. `pairing-code.ts` handles both wire formats and SDP compression. `pairing-connection.ts` owns the WebRTC connection from setup through shutdown. `channels.ts` handles delivery and named channels. Both connection and channel setup use `wait.ts` to clean up timers and listeners on completion, failure, or cancellation.
 
 Run the browser smoke test with Playwright's headless Chromium. It pairs two isolated browser contexts on the same machine and verifies that both peers can open channels, exchange messages, and close individual channels.
 

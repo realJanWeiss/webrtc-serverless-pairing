@@ -6,6 +6,37 @@ import { answerInvite, createInvite } from 'webrtc-serverless-pairing'
 const sdpWithoutCandidates = 'v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n'
 const sdp = `${sdpWithoutCandidates}a=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\n`
 
+class MockDataChannel extends EventTarget {
+  constructor(label, options) {
+    super()
+    this.label = label
+    this.ordered = options?.ordered ?? true
+    this.maxRetransmits = options?.maxRetransmits ?? null
+    this.maxPacketLifeTime = options?.maxPacketLifeTime ?? null
+  }
+
+  readyState = 'connecting'
+  bufferedAmount = 0
+  messages = []
+
+  receive(data) {
+    this.dispatchEvent(new MessageEvent('message', { data }))
+  }
+  send(data) {
+    if (data.length > 16) throw new TypeError('Message exceeds the negotiated size')
+    this.messages.push(data)
+  }
+  open() {
+    this.readyState = 'open'
+    this.dispatchEvent(new Event('open'))
+  }
+  close() {
+    if (this.readyState === 'closed') return
+    this.readyState = 'closed'
+    this.dispatchEvent(new Event('close'))
+  }
+}
+
 function mockConnections(t, localSdp = sdp) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'RTCPeerConnection')
   const connections = []
@@ -19,32 +50,12 @@ function mockConnections(t, localSdp = sdp) {
       connections.push(this)
     }
 
-    createDataChannel(label, options) {
-      const channel = new (class extends EventTarget {
-        label = label
-        ordered = options?.ordered ?? true
-        maxRetransmits = options?.maxRetransmits ?? null
-        maxPacketLifeTime = options?.maxPacketLifeTime ?? null
-        readyState = 'connecting'
-        bufferedAmount = 0
-        messages = []
+    receive(channel) {
+      this.dispatchEvent(Object.assign(new Event('datachannel'), { channel }))
+    }
 
-        send(data) {
-          if (data.length > 16) throw new TypeError('Message exceeds the negotiated size')
-          this.messages.push(data)
-        }
-        open() {
-          this.readyState = 'open'
-          this.onopen?.()
-          this.dispatchEvent(new Event('open'))
-        }
-        close() {
-          if (this.readyState === 'closed') return
-          this.readyState = 'closed'
-          this.onclose?.()
-          this.dispatchEvent(new Event('close'))
-        }
-      })()
+    createDataChannel(label, options) {
+      const channel = new MockDataChannel(label, options)
       this.channels.push(channel)
       return channel
     }
@@ -67,6 +78,15 @@ function mockConnections(t, localSdp = sdp) {
     else delete globalThis.RTCPeerConnection
   })
   return connections
+}
+
+async function createGuest(t, options) {
+  const connections = mockConnections(t)
+  const invite = await createInvite()
+  t.after(invite.cancel)
+  const answer = await answerInvite(invite.urlToken, options)
+  t.after(answer.cancel)
+  return { answer, connection: connections[1] }
 }
 
 test('invitations are independent and consume one valid answer after allowing retries', async t => {
@@ -192,8 +212,8 @@ test('aborting during ICE gathering removes its state listener and closes the co
   connection.iceGatheringState = 'gathering'
   const { promise: listening, resolve: started } = Promise.withResolvers()
   const addListener = connection.addEventListener.bind(connection)
-  t.mock.method(connection, 'addEventListener', (event, listener) => {
-    addListener(event, listener)
+  t.mock.method(connection, 'addEventListener', (event, listener, options) => {
+    addListener(event, listener, options)
     if (event === 'icegatheringstatechange') started()
   })
   await listening
@@ -228,23 +248,18 @@ test('a connection timeout consumes an applied answer and closes the pending con
 })
 
 test('a connected peer receives early messages and reports send failures without closing', async t => {
-  const connections = mockConnections(t)
   const received = []
   const failures = []
-  const invite = await createInvite()
-  t.after(invite.cancel)
   const controller = new AbortController()
-  const answer = await answerInvite(invite.urlToken, {
+  const { answer, connection } = await createGuest(t, {
     signal: controller.signal,
     onMessage: data => received.push(data),
     onLost: error => failures.push(error.code),
   })
-  t.after(answer.cancel)
-  const connection = connections[1]
   const reliable = connection.createDataChannel('webrtc-pairing')
-  connection.ondatachannel({ channel: reliable })
+  connection.receive(reliable)
   reliable.open()
-  reliable.onmessage({ data: 'initial state' })
+  reliable.receive('initial state')
   const peer = await answer.waitForPeer()
   t.after(peer.close)
   controller.abort()
@@ -256,32 +271,28 @@ test('a connected peer receives early messages and reports send failures without
   assert.deepEqual(reliable.messages, [])
   const unexpected = connection.createDataChannel('unexpected')
   unexpected.open()
-  connection.ondatachannel({ channel: unexpected })
+  connection.receive(unexpected)
   assert.equal(unexpected.readyState, 'closed')
   assert.deepEqual(failures, [])
   assert.equal(connection.closed, false)
-  reliable.onclose()
+  reliable.close()
   assert.deepEqual(failures, ['connection-failed'])
   assert.equal(peer.send('after close'), 'not-open')
 })
 
 test('named channels have independent delivery, messages, and lifetimes', async t => {
-  const connections = mockConnections(t)
   const received = []
   const incoming = []
   const closed = []
-  const invite = await createInvite()
-  t.after(invite.cancel)
-  const answer = await answerInvite(invite.urlToken, {
+  const { answer, connection } = await createGuest(t, {
     onChannel(channel) {
       incoming.push(channel)
       channel.onMessage = data => received.push(data)
       channel.onClose = () => closed.push(channel.name)
     },
   })
-  const connection = connections[1]
   const reliable = connection.createDataChannel('webrtc-pairing')
-  connection.ondatachannel({ channel: reliable })
+  connection.receive(reliable)
   reliable.open()
   const peer = await answer.waitForPeer()
   t.after(peer.close)
@@ -297,7 +308,7 @@ test('named channels have independent delivery, messages, and lifetimes', async 
   assert.equal(rawCursor.ordered, false)
   assert.equal(rawCursor.maxRetransmits, 0)
   rawCursor.open()
-  rawCursor.onmessage({ data: 'first cursor' })
+  rawCursor.receive('first cursor')
   const cursor = await opening
   assert.equal(cursor.delivery, 'unreliable')
   assert.equal(cursor.send('update'), 'queued')
@@ -308,8 +319,8 @@ test('named channels have independent delivery, messages, and lifetimes', async 
   for (let i = 0; i < 2; i++) {
     const rawNotes = connection.createDataChannel('notes')
     rawNotes.open()
-    connection.ondatachannel({ channel: rawNotes })
-    rawNotes.onmessage({ data: `first note ${i}` })
+    connection.receive(rawNotes)
+    rawNotes.receive(`first note ${i}`)
   }
   assert.notEqual(incoming[0], incoming[1])
   assert.equal(incoming[0].name, 'notes')
@@ -320,6 +331,18 @@ test('named channels have independent delivery, messages, and lifetimes', async 
   assert.equal(cursor.send('after close'), 'not-open')
   assert.equal(peer.send('still open'), 'queued')
   assert.equal(incoming[0].send('still open'), 'queued')
+
+  peer.close()
+  assert.deepEqual(closed, ['cursor', 'notes', 'notes'])
+})
+
+test('channel opening distinguishes rejection, timeout and peer closure', async t => {
+  const { answer, connection } = await createGuest(t)
+  const reliable = connection.createDataChannel('webrtc-pairing')
+  connection.receive(reliable)
+  reliable.open()
+  const peer = await answer.waitForPeer()
+  t.after(peer.close)
 
   const rejected = peer.openChannel('rejected')
   connection.channels.at(-1).close()
@@ -336,5 +359,106 @@ test('named channels have independent delivery, messages, and lifetimes', async 
   peer.close()
   await assert.rejects(pending, { code: 'closed' })
   await assert.rejects(peer.openChannel('after close'), { code: 'closed' })
-  assert.deepEqual(closed, ['cursor', 'notes', 'notes'])
+  for (const raw of connection.channels) {
+    for (const event of ['open', 'error', 'close', 'message']) {
+      assert.deepEqual(getEventListeners(raw, event), [])
+    }
+  }
+})
+
+test('an already-open incoming default channel completes pairing exactly once', async t => {
+  const controller = new AbortController()
+  const losses = []
+  const { answer, connection } = await createGuest(t, {
+    signal: controller.signal,
+    onLost: error => losses.push(error.code),
+  })
+  const channel = connection.createDataChannel('webrtc-pairing')
+  channel.open()
+  connection.receive(channel)
+  assert.deepEqual(getEventListeners(controller.signal, 'abort'), [])
+  const peer = await answer.waitForPeer()
+  t.after(peer.close)
+  channel.dispatchEvent(new Event('open'))
+  assert.equal(await answer.waitForPeer(), peer)
+  const duplicate = connection.createDataChannel('webrtc-pairing')
+  connection.receive(duplicate)
+  assert.equal(duplicate.readyState, 'closed')
+  connection.connectionState = 'failed'
+  connection.dispatchEvent(new Event('connectionstatechange'))
+  channel.close()
+  assert.deepEqual(losses, ['connection-failed'])
+  await assert.rejects(answer.waitForPeer(), { code: 'connection-failed' })
+  for (const event of ['message', 'close', 'open', 'error']) {
+    assert.deepEqual(getEventListeners(channel, event), [])
+  }
+})
+
+test('the default channel must provide ordered, reliable delivery', async t => {
+  const { answer, connection } = await createGuest(t)
+  const channel = connection.createDataChannel('webrtc-pairing', { maxRetransmits: 0 })
+  connection.receive(channel)
+  assert.equal(connection.closed, true)
+  await assert.rejects(answer.waitForPeer(), { code: 'connection-failed' })
+})
+
+test('a guest timeout is observable even when waiting starts later', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { answer, connection } = await createGuest(t)
+  t.mock.timers.tick(120_000)
+  assert.equal(connection.closed, true)
+  await assert.rejects(answer.waitForPeer(), { code: 'connection-timeout' })
+})
+
+test('cancellation interrupts a stalled answer and preserves the abort reason', async t => {
+  const connections = mockConnections(t)
+  const controller = new AbortController()
+  const invite = await createInvite({ signal: controller.signal })
+  t.after(invite.cancel)
+  const answer = await answerInvite(invite.urlToken)
+  t.after(answer.cancel)
+  const { promise: started, resolve } = Promise.withResolvers()
+  t.mock.method(connections[0], 'setRemoteDescription', () => {
+    resolve()
+    return new Promise(() => {})
+  })
+  const opening = invite.acceptAnswer(answer.urlToken)
+  await started
+  controller.abort('user cancelled')
+  await assert.rejects(opening, { code: 'closed', cause: 'user cancelled' })
+  assert.equal(connections[0].closed, true)
+  assert.deepEqual(getEventListeners(controller.signal, 'abort'), [])
+})
+
+test('a throwing onConnecting callback closes the connection and consumes the invite', async t => {
+  const connections = mockConnections(t)
+  const invite = await createInvite()
+  t.after(invite.cancel)
+  const answer = await answerInvite(invite.urlToken)
+  t.after(answer.cancel)
+  const failure = new Error('render failed')
+  await assert.rejects(
+    invite.acceptAnswer(answer.qrText, {
+      onConnecting() {
+        throw failure
+      },
+    }),
+    failure,
+  )
+  assert.equal(connections[0].closed, true)
+  await assert.rejects(invite.acceptAnswer(answer.urlToken), { code: 'invite-used' })
+})
+
+test('malformed URL payloads are rejected before creating a connection', async t => {
+  const connections = mockConnections(t)
+  for (const payload of ['A', 'aa aa', 'A'.repeat(32_001), 'abcd+', 'abcd/']) {
+    await assert.rejects(answerInvite(`0123456789abcdef.${payload}`), { code: 'invalid-code' })
+  }
+  assert.equal(connections.length, 0)
+})
+
+test('local SDP cannot exceed the remote decoder limit even if it compresses well', async t => {
+  const connections = mockConnections(t, sdp + 'a'.repeat(64_001 - sdp.length))
+  await assert.rejects(createInvite(), { code: 'invalid-code' })
+  assert.equal(connections[0].closed, true)
 })

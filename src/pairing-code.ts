@@ -9,13 +9,14 @@ const base45Alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:'
 const qrVersion = '1'
 const qrTerminator = ':'
 
-export type SdpPayload = string | Uint8Array<ArrayBuffer>
+export type SdpPayload = Uint8Array<ArrayBuffer>
 
 export function createPairingId() {
   return formatPairingId(crypto.getRandomValues(new Uint8Array(pairingIdLength)))
 }
 
 export async function encodePairingCode(id: string, sdp: string, signal: AbortSignal) {
+  if (sdp.length > maxDecodedSdpLength) throw new WebRtcPairingError('invalid-code')
   const stream = new Blob([sdp]).stream().pipeThrough(new CompressionStream('deflate'), { signal })
   const bytes = new Uint8Array(await new Response(stream).arrayBuffer())
   if (bytes.length > maxCompressedSdpLength) throw new WebRtcPairingError('invalid-code')
@@ -38,18 +39,11 @@ export async function encodePairingCode(id: string, sdp: string, signal: AbortSi
 
 export async function decodeSdp(payload: SdpPayload, signal: AbortSignal) {
   try {
-    let bytes = payload
-    if (typeof payload === 'string') {
-      if (!payload || payload.length > maxUrlSdpLength) throw new Error()
-      bytes = Uint8Array.from(atob(payload.replaceAll('-', '+').replaceAll('_', '/')), char =>
-        char.charCodeAt(0),
-      )
-    }
-    const reader = new Blob([bytes])
+    const reader = new Blob([payload])
       .stream()
       .pipeThrough(new DecompressionStream('deflate'), { signal })
       .getReader()
-    const decoder = new TextDecoder()
+    const decoder = new TextDecoder('utf-8', { fatal: true })
     let sdp = ''
     while (true) {
       const { done, value } = await reader.read()
@@ -81,8 +75,19 @@ export function parsePairingCode(text: string): { id: string; payload: SdpPayloa
     }
   }
 
-  const [id, payload, ...extra] = code.split('.')
-  if (payload !== undefined && !extra.length) return { id, payload }
+  // Check the fixed-width prefix before decoding or allocating the payload.
+  if (!/^[a-f\d]{16}\./.test(code)) return
+  const id = code.slice(0, pairingIdLength * 2)
+  const payload = code.slice(id.length + 1)
+  if (payload.length > maxUrlSdpLength || !/^[A-Za-z0-9_-]+$/.test(payload)) {
+    throw new WebRtcPairingError('invalid-code')
+  }
+  try {
+    const binary = atob(payload.replaceAll('-', '+').replaceAll('_', '/'))
+    return { id, payload: Uint8Array.from(binary, char => char.charCodeAt(0)) }
+  } catch (cause) {
+    throw new WebRtcPairingError('invalid-code', { cause })
+  }
 }
 
 function formatPairingId(bytes: Uint8Array) {

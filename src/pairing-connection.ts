@@ -1,62 +1,73 @@
-import type {
-  WebRtcChannel,
-  WebRtcChannelOptions,
-  WebRtcPairingOptions,
-  WebRtcPeer,
-  WebRtcSendResult,
-} from './index.js'
-import { decodeSdp, encodePairingCode, parsePairingCode, type SdpPayload } from './pairing-code.js'
+import { defaultChannelName, isReliable, openChannel, receiveChannel, send } from './channels.js'
+import { decodeSdp, encodePairingCode, type SdpPayload } from './pairing-code.js'
 import { WebRtcPairingError } from './pairing-error.js'
+import type { WebRtcPairingOptions, WebRtcPeer } from './types.js'
+import { interruptible, waitForEvent } from './wait.js'
 
 const iceGatheringTimeoutMs = 12_000
-const channelOpeningTimeoutMs = 20_000
-const reliableBufferLimit = 128 * 1024
-const defaultChannelName = 'webrtc-pairing'
 
 export class PairingConnection {
   private readonly connection: RTCPeerConnection
   private readonly stopped = new AbortController()
   private readonly signal = this.stopped.signal
   private readonly options: WebRtcPairingOptions
-  private finishOpening!: () => void
-  private readonly opening = new Promise<void>(resolve => {
+  private defaultChannel?: RTCDataChannel
+  private opened = false
+  private timeout?: ReturnType<typeof setTimeout>
+
+  // Store failure as a value so a timeout before the first waitForPeer()
+  // cannot cause an unhandled rejection.
+  private finishOpening!: (result: WebRtcPeer | WebRtcPairingError) => void
+  private readonly opening = new Promise<WebRtcPeer | WebRtcPairingError>(resolve => {
     this.finishOpening = resolve
   })
-  private readonly peer: WebRtcPeer = {
-    send: data => this.send(this.defaultChannel, data),
-    openChannel: (name, options) => this.openChannel(name, options),
-    close: () => this.close(),
-  }
-  private opened = false
-  private defaultChannel?: RTCDataChannel
-  private timeout?: ReturnType<typeof setTimeout>
 
   constructor(options: WebRtcPairingOptions) {
     if (options.signal?.aborted)
       throw new WebRtcPairingError('closed', { cause: options.signal.reason })
     this.options = { ...options }
-    this.connection = new RTCPeerConnection({ iceServers: [] })
+    const connection = new RTCPeerConnection({ iceServers: [] })
+    this.connection = connection
+    const listeners = { signal: this.signal }
     options.signal?.addEventListener('abort', this.cancel, { once: true })
-    this.connection.ondatachannel = ({ channel }) => this.receiveChannel(channel)
-    this.connection.onconnectionstatechange = () => {
-      if (this.connection.connectionState === 'failed') this.fail('connection-failed')
-    }
+    connection.addEventListener(
+      'datachannel',
+      ({ channel }) => {
+        if (channel.label === defaultChannelName && !this.defaultChannel) {
+          if (!isReliable(channel)) this.fail()
+          else this.attachDefaultChannel(channel)
+        } else {
+          receiveChannel(channel, this.signal, this.options.onChannel)
+        }
+      },
+      listeners,
+    )
+    connection.addEventListener(
+      'connectionstatechange',
+      () => {
+        if (connection.connectionState === 'failed') this.fail()
+      },
+      listeners,
+    )
   }
 
   async prepareCode(id: string, remoteOffer?: SdpPayload) {
+    const pc = this.connection
     try {
       if (remoteOffer !== undefined) {
         await this.applyRemoteDescription('offer', remoteOffer)
       } else {
-        this.attachDefaultChannel(this.connection.createDataChannel(defaultChannelName))
+        this.attachDefaultChannel(pc.createDataChannel(defaultChannelName))
       }
       // WebRTC chooses an offer or answer based on whether a remote offer is pending.
-      await this.interruptible(this.connection.setLocalDescription())
-      await this.waitForIce()
-      const sdp = this.connection.localDescription?.sdp
+      await interruptible(this.signal, pc.setLocalDescription())
+      await waitForIce(pc, this.signal)
+      this.throwIfClosed()
+      const sdp = pc.localDescription?.sdp
       if (!sdp?.includes('a=candidate:')) throw new WebRtcPairingError('no-candidates')
-      return await this.interruptible(encodePairingCode(id, sdp, this.signal))
+      return await interruptible(this.signal, encodePairingCode(id, sdp, this.signal))
     } catch (cause) {
+      this.throwIfClosed()
       const error =
         cause instanceof WebRtcPairingError
           ? cause
@@ -66,26 +77,32 @@ export class PairingConnection {
     }
   }
 
-  async applyAnswer(id: string, text: string) {
+  async applyRemoteDescription(type: 'offer' | 'answer', payload: SdpPayload) {
     this.throwIfClosed()
-    const answer = parsePairingCode(text)
-    if (!answer?.payload) throw new WebRtcPairingError('invalid-code')
-    if (answer.id !== id) throw new WebRtcPairingError('wrong-invite')
-    await this.applyRemoteDescription('answer', answer.payload)
-  }
-
-  async waitForPeer() {
-    await this.opening
+    const sdp = await interruptible(this.signal, decodeSdp(payload, this.signal))
     this.throwIfClosed()
-    return this.peer
+    try {
+      await interruptible(this.signal, this.connection.setRemoteDescription({ type, sdp }))
+    } catch (cause) {
+      this.throwIfClosed()
+      throw new WebRtcPairingError('invalid-code', { cause })
+    }
   }
 
   startTimeout(defaultMs: number) {
-    if (this.opened || this.signal.aborted) return
+    this.throwIfClosed()
+    if (this.opened) return
     this.timeout = setTimeout(
-      () => this.fail('connection-timeout'),
+      () => this.close(new WebRtcPairingError('connection-timeout')),
       this.options.connectionTimeoutMs ?? defaultMs,
     )
+  }
+
+  async waitForPeer(): Promise<WebRtcPeer> {
+    const result = await this.opening
+    if (result instanceof WebRtcPairingError) throw result
+    this.throwIfClosed()
+    return result
   }
 
   readonly cancel = () => {
@@ -93,198 +110,63 @@ export class PairingConnection {
       this.close(new WebRtcPairingError('closed', { cause: this.options.signal?.reason }))
   }
 
-  private async applyRemoteDescription(type: 'offer' | 'answer', payload: SdpPayload) {
-    const sdp = await this.interruptible(decodeSdp(payload, this.signal))
-    try {
-      this.throwIfClosed()
-      await this.interruptible(this.connection.setRemoteDescription({ type, sdp }))
-    } catch (cause) {
-      this.throwIfClosed()
-      throw new WebRtcPairingError('invalid-code', { cause })
-    }
-  }
-
-  private send(
-    channel: RTCDataChannel | undefined,
-    data: string,
-    unreliable = false,
-  ): WebRtcSendResult {
-    if (channel?.readyState !== 'open' || this.signal.aborted) return 'not-open'
-    if (unreliable && channel.bufferedAmount > 0) return 'dropped'
-    if (channel.bufferedAmount > reliableBufferLimit) return 'backpressure'
-    try {
-      channel.send(data)
-      return 'queued'
-    } catch (error) {
-      if (error instanceof TypeError) return 'too-large'
-      if (error instanceof DOMException && error.name === 'InvalidStateError') return 'not-open'
-      if (error instanceof DOMException && error.name === 'OperationError') {
-        return unreliable ? 'dropped' : 'backpressure'
-      }
-      throw error
-    }
+  throwIfClosed() {
+    this.signal.throwIfAborted()
   }
 
   close(error = new WebRtcPairingError('closed')) {
     if (this.signal.aborted) return
     this.stopped.abort(error)
-    this.finishSetup()
+    if (!this.opened) this.finishSetup(error)
     this.connection.close()
   }
 
-  private finishSetup() {
+  private finishSetup(result: WebRtcPeer | WebRtcPairingError) {
     clearTimeout(this.timeout)
     this.options.signal?.removeEventListener('abort', this.cancel)
-    this.finishOpening()
+    this.finishOpening(result)
   }
 
-  private fail(code: 'connection-timeout' | 'connection-failed') {
+  private readonly fail = () => {
     if (this.signal.aborted) return
-    const error = new WebRtcPairingError(code)
+    const error = new WebRtcPairingError('connection-failed')
     this.close(error)
     if (this.opened) this.options.onLost?.(error)
   }
 
-  throwIfClosed() {
-    this.signal.throwIfAborted()
-  }
-
-  private async interruptible<T>(operation: Promise<T>) {
-    const { signal } = this
-    let abort!: () => void
-    const cancelled = new Promise<never>((_, reject) => {
-      abort = () => reject(signal.reason)
-      signal.addEventListener('abort', abort, { once: true })
-      if (signal.aborted) abort()
-    })
-    try {
-      const result = await Promise.race([cancelled, operation])
-      signal.throwIfAborted()
-      return result
-    } finally {
-      signal.removeEventListener('abort', abort)
-    }
-  }
-
   private attachDefaultChannel(channel: RTCDataChannel) {
     this.defaultChannel = channel
-    channel.onopen = () => {
-      if (this.signal.aborted) return
+    const { signal, connection } = this
+    const listeners = { signal }
+    const opened = () => {
       this.opened = true
-      this.finishSetup()
+      this.finishSetup({
+        send: data => send(channel, signal, data),
+        openChannel: (name, options) => openChannel(connection, signal, name, options),
+        close: () => this.close(),
+      })
     }
-    channel.onclose = channel.onerror = () => this.fail('connection-failed')
-    channel.onmessage = ({ data }) => {
-      if (!this.signal.aborted && typeof data === 'string') this.options.onMessage?.(data)
-    }
-  }
-
-  private receiveChannel(channel: RTCDataChannel) {
-    if (this.signal.aborted) {
-      channel.close()
-      return
-    }
-    if (channel.label === defaultChannelName && !this.defaultChannel) {
-      this.attachDefaultChannel(channel)
-      return
-    }
-    const onChannel = this.options.onChannel
-    if (!onChannel || !channel.label || channel.label === defaultChannelName) {
-      channel.close()
-      return
-    }
-    try {
-      onChannel(this.wrapChannel(channel))
-    } catch (error) {
-      channel.close()
-      throw error
-    }
-  }
-
-  private async openChannel(name: string, options: WebRtcChannelOptions = {}) {
-    this.throwIfClosed()
-    if (!name || name === defaultChannelName) throw new TypeError('Invalid data channel name.')
-    const channel = this.connection.createDataChannel(
-      name,
-      options.delivery === 'unreliable' ? { ordered: false, maxRetransmits: 0 } : undefined,
+    channel.addEventListener('close', this.fail, listeners)
+    channel.addEventListener('error', this.fail, listeners)
+    channel.addEventListener(
+      'message',
+      ({ data }) => {
+        if (typeof data === 'string') this.options.onMessage?.(data)
+      },
+      listeners,
     )
-    const handle = this.wrapChannel(channel, options)
-    const opening = new AbortController()
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    try {
-      await this.interruptible(
-        new Promise<void>((resolve, reject) => {
-          const listeners = { signal: opening.signal }
-          const fail = (cause?: unknown) =>
-            reject(new WebRtcPairingError('channel-failed', { cause }))
-          channel.addEventListener('open', () => resolve(), listeners)
-          channel.addEventListener('close', () => fail(), listeners)
-          channel.addEventListener('error', event => fail(event.error), listeners)
-          timeout = setTimeout(
-            () => reject(new WebRtcPairingError('channel-timeout')),
-            channelOpeningTimeoutMs,
-          )
-        }),
-      )
-      if (channel.readyState !== 'open') throw new WebRtcPairingError('channel-failed')
-      return handle
-    } catch (error) {
-      channel.close()
-      throw error
-    } finally {
-      opening.abort()
-      clearTimeout(timeout)
-    }
+    if (channel.readyState === 'open') opened()
+    else channel.addEventListener('open', opened, { signal, once: true })
   }
+}
 
-  private wrapChannel(channel: RTCDataChannel, options: WebRtcChannelOptions = {}): WebRtcChannel {
-    const unreliable =
-      !channel.ordered || channel.maxRetransmits !== null || channel.maxPacketLifeTime !== null
-    const handle: WebRtcChannel = {
-      name: channel.label,
-      delivery: unreliable ? 'unreliable' : 'reliable',
-      onMessage: options.onMessage,
-      onClose: options.onClose,
-      send: data => this.send(channel, data, unreliable),
-      close: () => channel.close(),
+// Each side sends a single code, so include all local candidates.
+async function waitForIce(pc: RTCPeerConnection, signal: AbortSignal) {
+  if (pc.iceGatheringState === 'complete') return
+  await waitForEvent(signal, iceGatheringTimeoutMs, 'ice-timeout', (listeners, done) => {
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') done()
     }
-    channel.onmessage = ({ data }) => {
-      if (!this.signal.aborted && channel.readyState === 'open' && typeof data === 'string')
-        handle.onMessage?.(data)
-    }
-    const reportClose = () => {
-      this.signal.removeEventListener('abort', reportClose)
-      channel.removeEventListener('close', reportClose)
-      channel.onmessage = null
-      handle.onClose?.()
-    }
-    channel.addEventListener('close', reportClose)
-    this.signal.addEventListener('abort', reportClose)
-    return handle
-  }
-
-  private async waitForIce() {
-    const pc = this.connection
-    // Each side sends a single code, so wait for all local candidates.
-    if (pc.iceGatheringState === 'complete') return
-    let check!: () => void
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    const gathering = new Promise<void>((resolve, reject) => {
-      check = () => {
-        if (pc.iceGatheringState === 'complete') resolve()
-      }
-      pc.addEventListener('icegatheringstatechange', check)
-      timeout = setTimeout(
-        () => reject(new WebRtcPairingError('ice-timeout')),
-        iceGatheringTimeoutMs,
-      )
-      check()
-    })
-    try {
-      await this.interruptible(gathering)
-    } finally {
-      clearTimeout(timeout)
-      pc.removeEventListener('icegatheringstatechange', check)
-    }
-  }
+    pc.addEventListener('icegatheringstatechange', check, listeners)
+  })
 }
